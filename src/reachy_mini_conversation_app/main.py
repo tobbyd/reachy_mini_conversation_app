@@ -122,8 +122,10 @@ def run(
     # Putting these dependencies here makes the dashboard faster to load when the conversation app is installed
     from reachy_mini_conversation_app.moves import MovementManager
     from reachy_mini_conversation_app.config import (
+        GEMINI_BACKEND,
         HF_LOCAL_CONNECTION_MODE,
         config,
+        get_backend,
         set_instance_path,
         set_custom_profile,
         get_hf_connection_selection,
@@ -204,7 +206,13 @@ def run(
     )
 
     def build_handler() -> ConversationHandler:
-        """Build a Hugging Face realtime handler for the current runtime config."""
+        """Build a realtime handler for the currently selected backend."""
+        if get_backend() == GEMINI_BACKEND:
+            from reachy_mini_conversation_app.gemini_live import GeminiLiveHandler
+
+            logger.info("Using Gemini Live realtime handler (model=%s)", config.GEMINI_MODEL_NAME)
+            return GeminiLiveHandler(deps, instance_path=instance_path)
+
         from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
 
         hf_connection_selection = get_hf_connection_selection()

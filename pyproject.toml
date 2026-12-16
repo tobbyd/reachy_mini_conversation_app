@@ -31,13 +31,14 @@ dependencies = [
 
     #OpenAI (used by the Hugging Face backend)
     "openai==2.28.0",
-
+    
     #Reachy mini
     "reachy_mini_dances_library",
     "reachy-mini>=1.11.0",
     "mcp>=2.0,<3",
     "mcp-types>=2.0,<3",
     "httpx2>=2.5.0",
+    "google-genai==3.8.0",
 ]
 
 [dependency-groups]

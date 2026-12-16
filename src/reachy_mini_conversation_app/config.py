@@ -62,6 +62,19 @@ HF_AVAILABLE_VOICES: list[str] = [
     "Vivian",
 ]
 
+# Voices supported by the Gemini Live API.
+GEMINI_AVAILABLE_VOICES: list[str] = [
+    "Aoede",
+    "Charon",
+    "Fenrir",
+    "Kore",
+    "Leda",
+    "Orus",
+    "Puck",
+    "Zephyr",
+]
+GEMINI_DEFAULT_VOICE = "Kore"
+
 
 @dataclass(frozen=True)
 class SpeechLanguage:
@@ -88,6 +101,17 @@ HF_SPEECH_LANGUAGES: tuple[SpeechLanguage, ...] = (
 )
 
 HF_BACKEND = "huggingface"
+GEMINI_BACKEND = "gemini"
+# Default Gemini Live model (kept current; overridable via GEMINI_MODEL_NAME).
+GEMINI_MODEL_NAME_ENV = "GEMINI_MODEL_NAME"
+GEMINI_DEFAULT_MODEL_NAME = "gemini-4-live"
+# API key read from GEMINI_API_KEY, falling back to GOOGLE_API_KEY.
+GEMINI_API_KEY_ENV = "GEMINI_API_KEY"
+GEMINI_GOOGLE_API_KEY_ENV = "GOOGLE_API_KEY"
+# Backend selector: "gemini" or "huggingface". Hugging Face stays the default
+# so existing installs keep their behaviour unchanged.
+REACHY_MINI_BACKEND_ENV = "REACHY_MINI_BACKEND"
+DEFAULT_BACKEND = HF_BACKEND
 HF_REALTIME_CONNECTION_MODE_ENV = "HF_REALTIME_CONNECTION_MODE"
 HF_REALTIME_WS_URL_ENV = "HF_REALTIME_WS_URL"
 REALTIME_TRANSCRIPTION_LANGUAGE_ENV = "REALTIME_TRANSCRIPTION_LANGUAGE"
@@ -383,6 +407,11 @@ class Config:
     GESTURES_LEVEL = _env_gestures_level()
     HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
 
+    # Gemini Live backend configuration (only used when REACHY_MINI_BACKEND=gemini).
+    GEMINI_API_KEY = os.getenv(GEMINI_API_KEY_ENV) or os.getenv(GEMINI_GOOGLE_API_KEY_ENV)
+    GEMINI_MODEL_NAME = os.getenv(GEMINI_MODEL_NAME_ENV) or GEMINI_DEFAULT_MODEL_NAME
+    REACHY_MINI_BACKEND = os.getenv(REACHY_MINI_BACKEND_ENV) or DEFAULT_BACKEND
+
     logger.debug(
         "HF mode: %s, HF session URL set: %s, HF direct URL set: %s",
         HF_REALTIME_CONNECTION_MODE,
@@ -494,6 +523,9 @@ def refresh_runtime_config_from_env() -> None:
         os.getenv(REALTIME_TRANSCRIPTION_LANGUAGE_ENV)
     )
     config.HF_TOKEN = os.getenv("HF_TOKEN")
+    config.GEMINI_API_KEY = os.getenv(GEMINI_API_KEY_ENV) or os.getenv(GEMINI_GOOGLE_API_KEY_ENV)
+    config.GEMINI_MODEL_NAME = os.getenv(GEMINI_MODEL_NAME_ENV) or GEMINI_DEFAULT_MODEL_NAME
+    config.REACHY_MINI_BACKEND = os.getenv(REACHY_MINI_BACKEND_ENV) or DEFAULT_BACKEND
     config.REACHY_MINI_CUSTOM_PROFILE = LOCKED_PROFILE or os.getenv("REACHY_MINI_CUSTOM_PROFILE")
     config.MEMORY_ENABLED = _env_flag(MEMORY_ENABLED_ENV, default=True)
     config.CAMERA_ENABLED = _env_flag(CAMERA_ENABLED_ENV, default=True)
@@ -561,13 +593,32 @@ def resolve_instance_path(legacy: Path) -> Path:
     return target
 
 
+def get_backend() -> str:
+    """Return the selected conversation backend: ``"gemini"`` or ``"huggingface"``."""
+    return config.REACHY_MINI_BACKEND or DEFAULT_BACKEND
+
+
+def get_gemini_model_name() -> str:
+    """Return the configured Gemini Live model name."""
+    return config.GEMINI_MODEL_NAME or GEMINI_DEFAULT_MODEL_NAME
+
+
+def get_gemini_api_key() -> str | None:
+    """Return the configured Gemini API key, if any."""
+    return config.GEMINI_API_KEY or None
+
+
 def get_available_voices() -> list[str]:
-    """Return the curated Hugging Face voice list."""
+    """Return the voice list for the currently selected backend."""
+    if get_backend() == GEMINI_BACKEND:
+        return list(GEMINI_AVAILABLE_VOICES)
     return list(HF_AVAILABLE_VOICES)
 
 
 def get_default_voice() -> str:
-    """Return the default Hugging Face voice."""
+    """Return the default voice for the currently selected backend."""
+    if get_backend() == GEMINI_BACKEND:
+        return GEMINI_DEFAULT_VOICE
     return HF_DEFAULTS.voice
 
 
