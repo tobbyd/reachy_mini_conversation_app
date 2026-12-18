@@ -100,7 +100,7 @@ stateDiagram-v2
    - Andernfalls wird jeder eingehende Frame (auf 16 kHz Mono `int16` normalisiert):
      1. in den **Pre-Roll-Ringpuffer** (Standard: 400 ms) geschrieben,
      2. durch die gate-eigene `SileroVAD.process()` geprüft.
-   - **Solange VAD = `False` (Stille):** Sherpa-ONNX KWS wird **nicht** aufgerufen (0 % KWS-CPU-Last). Beim Übergang `True -> False` wird der KWS-Stream zurückgesetzt (`spotter.reset_stream(stream)`).
+   - **Solange VAD = `False` (Stille):** Sherpa-ONNX KWS wird **nicht** aufgerufen (0 % KWS-CPU-Last). Beim Übergang `True -> False` werden noch einmal **320 ms Stille (Tail-Padding)** in den KWS-Stream eingespeist, um isolierte Wakewords ohne Folgefrage sauber abzuschließen (ein Treffer aktiviert noch `ACTIVE`), bevor der Stream zurückgesetzt wird (`spotter.reset_stream(stream)`).
    - **Sobald VAD = `True` (Sprache):**
      - Beim Übergang `False -> True` wird zuerst der Inhalt des Pre-Roll-Ringpuffers in den KWS-Stream eingespeist und der Ringpuffer geleert (keine Duplikate), danach jeder Live-Frame.
      - Bei Treffer (`result != ""`):
@@ -171,14 +171,14 @@ Alle neuen Variablen werden in `config.py` (inkl. `refresh_runtime_config_from_e
 | Risiko / Edge Case | Bewertung & Lösung im Konzept |
 |---|---|
 | **160 ms VAD-Anlaufzeit (`SileroVAD.MIN_SPEECH_SAMPLES`)** | Ohne Pre-Roll fehlt die erste Silbe („Hey“). Gelöst durch 400 ms Ringpuffer, der bei VAD `False → True` einmalig vor dem Live-Frame eingespeist und geleert wird. |
-| **Startup-Greeting bei Reconnects im `STANDBY`** | `LocalStream` merkt sich app-weit, ob das einmalige Startup-Greeting bereits gesendet wurde (`_initial_greeting_played`). Bei Reconnects erhalten neu erzeugte Handler ein Flag zur Unterdrückung des Greetings. |
+| **Startup-Greeting bei Reconnects & Profilwechseln im `STANDBY`** | `LocalStream` markiert das einmalige Startup-Greeting erst nach tatsächlichem Versand (`startup_greeting_prompt`) als erledigt (fehlgeschlagene Erst-Connects zählen nicht). Danach bleiben Reconnects und Profilwechsel im `STANDBY` stumm; Profilwechsel im `ACTIVE` sprechen normal weiter. |
 | **Selbst-Aktivierung während des Startup-Greetings / `say()`** | Echo-Guard im `STANDBY` pausiert KWS und resettet den Stream, solange `playback_pending_frames > 0` oder `now < playback_until`. |
 | **Fail-Open Privacy-Risiko bei Modell-/KWS-Fehler** | Durch expliziten Zustand **`FAILED` (Fail-Closed)** ausgeschlossen: kein Mikrofon-Audio verlässt das Gerät. |
 | **Konflikt mit `LOCAL_VAD_ENABLED=false`** | Die gate-eigene `SileroVAD` läuft im `STANDBY` unabhängig von `LOCAL_VAD_ENABLED` (dieses steuert weiterhin nur Barge-in/Listening im aktiven Gespräch). |
-| **Abgrenzung `enter_standby` vs. `go_to_sleep`** | `go_to_sleep` stoppt weiterhin die App. Das neue Tool `enter_standby` schaltet nur das `WakeWordGate` nach `finish_speaking()` zurück auf `STANDBY`. Bei `WAKE_WORD_ENABLED=false` gibt es eine saubere Meldung zurück (oder wird nicht registriert). |
+| **Abgrenzung `enter_standby` vs. `go_to_sleep`** | `go_to_sleep` stoppt weiterhin die App. Das neue Tool `enter_standby` schaltet nur das `WakeWordGate` nach `finish_speaking()` zurück auf `STANDBY` und ist bei `WAKE_WORD_ENABLED=true` immer aktiv (wie `SystemTool`, unabhängig von Profil-Tool-Overrides; `WAKE_WORD_ENABLED` ist Teil von `_TOOLS_SIGNATURE`). |
 | **Sample-Rate != 16 kHz** | `WakeWordGate` normalisiert eingehende Frames einheitlich auf Mono `int16` / `16000 Hz` (Resampling nur bei Abweichung, sonst No-Op). |
-| **Plattform-Wheels (`sherpa-onnx`)** | `sherpa-onnx` wird als Standard-Dependency in `pyproject.toml` aufgenommen und per `uv lock` für Linux (`x86_64`, `aarch64` / RPi CM4), macOS und Windows abgesichert. |
-| **Gemini Live Video-Streaming im `STANDBY`** | `GeminiLiveHandler._video_sender_loop()` streamt bei `CAMERA_ENABLED=true` standardmäßig ~1 FPS JPEG-Frames an Gemini (Kosten ~\$0,002/Min. + 2-Min.-Session-Limit). Gelöst über ein `standby`-Flag am `ConversationHandler`, das den Video-Sender im `STANDBY`/`FAILED` pausiert, sodass eine stille Gemini-Live-Verbindung \$0 kostet. |
+| **Plattform-Wheels (`sherpa-onnx`)** | `sherpa-onnx>=2.0.2` wird als Standard-Dependency in `pyproject.toml` aufgenommen und per `uv lock` für Linux (`x86_64`, `aarch64` / RPi CM4), macOS und Windows abgesichert. |
+| **Gemini Live Video-Streaming im `STANDBY` (inkl. Erststart)** | `GeminiLiveHandler._video_sender_loop()` streamt bei `CAMERA_ENABLED=true` standardmäßig ~1 FPS JPEG-Frames an Gemini (Kosten ~\$0,002/Min. + 2-Min.-Session-Limit). Gelöst über ein `standby`-Flag am `ConversationHandler`, das bei `WAKE_WORD_ENABLED=true` bereits ab Sekunde 0 in `_install_handler()` auf `True` gesetzt wird (auch während des initialen Modell-Downloads), sodass eine stille Gemini-Live-Verbindung \$0 kostet. |
 | **Server-Idle-Timeouts im `STANDBY`** | `LocalStream._run_handler_startup_loop()` reconnectet automatisch im Hintergrund; durch unterdrückte Reconnect-Greetings bleibt das für den Nutzer unsichtbar. |
 
 ---
