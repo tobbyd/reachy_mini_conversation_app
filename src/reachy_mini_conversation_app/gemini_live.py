@@ -303,9 +303,7 @@ class GeminiLiveHandler(ConversationHandler):
             logger.warning("GEMINI_API_KEY missing. Proceeding with a placeholder (tests/offline).")
             gemini_api_key = "DUMMY"
 
-        self.client = genai.Client(
-            api_key=gemini_api_key,
-            http_options={"api_version": "v1beta"})
+        self.client = genai.Client(api_key=gemini_api_key, http_options={"api_version": "v1beta"})
 
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
@@ -448,6 +446,9 @@ class GeminiLiveHandler(ConversationHandler):
         """Prompt Gemini to open the conversation once the live session is ready."""
         if self._startup_greeting_sent or not self.session:
             return
+        if self.suppress_startup_greeting:
+            self._startup_greeting_sent = True
+            return
 
         greeting_prompt = get_session_greeting_prompt().strip()
         if not greeting_prompt:
@@ -552,7 +553,7 @@ class GeminiLiveHandler(ConversationHandler):
         logger.info("Video sender loop started (1 FPS)")
         while not self._stop_event.is_set():
             try:
-                if self.session and self.deps.camera_enabled:
+                if self.session and self.deps.camera_enabled and not self.standby:
                     frame = self.deps.reachy_mini.media.get_frame_jpeg()
                     if frame is not None:
                         await self.session.send_realtime_input(video=types.Blob(data=frame, mime_type="image/jpeg"))

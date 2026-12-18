@@ -90,3 +90,57 @@ def test_gestures_level_follows_environment(
     monkeypatch.setattr(config.config, "GESTURES_LEVEL", "unset")
     config.refresh_runtime_config_from_env()
     assert config.config.GESTURES_LEVEL == expected
+
+
+def test_wake_word_config_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wake word config defaults safely and picks up valid environment overrides."""
+    for env_name in (
+        config.WAKE_WORD_ENABLED_ENV,
+        config.WAKE_WORDS_ENV,
+        config.WAKE_WORD_TIMEOUT_SECONDS_ENV,
+        config.WAKE_WORD_THRESHOLD_ENV,
+        config.WAKE_WORD_SCORE_ENV,
+        config.WAKE_WORD_PRE_ROLL_MS_ENV,
+        config.WAKE_WORD_MODEL_DIR_ENV,
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+
+    config.refresh_runtime_config_from_env()
+    assert config.config.WAKE_WORD_ENABLED is False
+    assert config.config.WAKE_WORDS == config.DEFAULT_WAKE_WORDS
+    assert config.config.WAKE_WORD_TIMEOUT_SECONDS == config.DEFAULT_WAKE_WORD_TIMEOUT_SECONDS
+    assert config.config.WAKE_WORD_THRESHOLD == config.DEFAULT_WAKE_WORD_THRESHOLD
+    assert config.config.WAKE_WORD_SCORE == config.DEFAULT_WAKE_WORD_SCORE
+    assert config.config.WAKE_WORD_PRE_ROLL_MS == config.DEFAULT_WAKE_WORD_PRE_ROLL_MS
+    assert config.config.WAKE_WORD_MODEL_DIR is None
+
+    monkeypatch.setenv(config.WAKE_WORD_ENABLED_ENV, "true")
+    monkeypatch.setenv(config.WAKE_WORDS_ENV, "Hey Reachy, Hallo Ritschi")
+    monkeypatch.setenv(config.WAKE_WORD_TIMEOUT_SECONDS_ENV, "30")
+    monkeypatch.setenv(config.WAKE_WORD_THRESHOLD_ENV, "0.4")
+    monkeypatch.setenv(config.WAKE_WORD_SCORE_ENV, "2.0")
+    monkeypatch.setenv(config.WAKE_WORD_PRE_ROLL_MS_ENV, "500")
+    monkeypatch.setenv(config.WAKE_WORD_MODEL_DIR_ENV, "/tmp/kws-model")
+
+    config.refresh_runtime_config_from_env()
+    assert config.config.WAKE_WORD_ENABLED is True
+    assert config.config.WAKE_WORDS == "Hey Reachy, Hallo Ritschi"
+    assert config.config.WAKE_WORD_TIMEOUT_SECONDS == 30.0
+    assert config.config.WAKE_WORD_THRESHOLD == 0.4
+    assert config.config.WAKE_WORD_SCORE == 2.0
+    assert config.config.WAKE_WORD_PRE_ROLL_MS == 500
+    assert config.config.WAKE_WORD_MODEL_DIR == "/tmp/kws-model"
+
+
+def test_wake_word_config_invalid_numeric_values_fall_back_to_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Out-of-range or unparseable wake word numeric env vars fall back to defaults."""
+    monkeypatch.setenv(config.WAKE_WORD_TIMEOUT_SECONDS_ENV, "not-a-number")
+    monkeypatch.setenv(config.WAKE_WORD_THRESHOLD_ENV, "1.5")
+    monkeypatch.setenv(config.WAKE_WORD_SCORE_ENV, "-0.5")
+    monkeypatch.setenv(config.WAKE_WORD_PRE_ROLL_MS_ENV, "-10")
+
+    config.refresh_runtime_config_from_env()
+    assert config.config.WAKE_WORD_TIMEOUT_SECONDS == config.DEFAULT_WAKE_WORD_TIMEOUT_SECONDS
+    assert config.config.WAKE_WORD_THRESHOLD == config.DEFAULT_WAKE_WORD_THRESHOLD
+    assert config.config.WAKE_WORD_SCORE == config.DEFAULT_WAKE_WORD_SCORE
+    assert config.config.WAKE_WORD_PRE_ROLL_MS == config.DEFAULT_WAKE_WORD_PRE_ROLL_MS

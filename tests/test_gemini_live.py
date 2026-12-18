@@ -489,3 +489,34 @@ async def test_get_available_voices_returns_gemini_catalog(
     assert "Kore" in voices
     assert "Zephyr" in voices
     assert "Aiden" not in voices
+
+
+@pytest.mark.asyncio
+async def test_video_sender_loop_pauses_while_in_standby() -> None:
+    """Gemini video sender does not stream JPEG frames while handler.standby is True."""
+    robot = MagicMock()
+    robot.media.get_frame_jpeg.return_value = b"jpeg-bytes"
+    deps = ToolDependencies(reachy_mini=robot, movement_manager=MagicMock(), camera_enabled=True)
+    handler = GeminiLiveHandler(deps)
+    handler.session = AsyncMock()
+    handler.standby = True
+
+    async def _stop_after_one_tick() -> None:
+        await asyncio.sleep(0.05)
+        handler._stop_event.set()
+
+    await asyncio.gather(handler._video_sender_loop(), _stop_after_one_tick())
+    handler.session.send_realtime_input.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_startup_greeting_skipped_when_suppressed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """suppress_startup_greeting prevents sending the greeting prompt on reconnects."""
+    monkeypatch.setattr(gemini_mod, "get_session_greeting_prompt", lambda: "Say hello!")
+    handler = GeminiLiveHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
+    handler.session = AsyncMock()
+    handler.suppress_startup_greeting = True
+
+    await handler._send_startup_greeting_prompt()
+    handler.session.send_client_content.assert_not_awaited()
+    assert handler._startup_greeting_sent is True

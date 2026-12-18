@@ -118,6 +118,18 @@ REALTIME_TRANSCRIPTION_LANGUAGE_ENV = "REALTIME_TRANSCRIPTION_LANGUAGE"
 MEMORY_ENABLED_ENV = "REACHY_MINI_MEMORY_ENABLED"
 CAMERA_ENABLED_ENV = "REACHY_MINI_CAMERA_ENABLED"
 INSTANCE_PATH_ENV = "REACHY_MINI_INSTANCE_PATH"
+WAKE_WORD_ENABLED_ENV = "WAKE_WORD_ENABLED"
+WAKE_WORDS_ENV = "WAKE_WORDS"
+WAKE_WORD_TIMEOUT_SECONDS_ENV = "WAKE_WORD_TIMEOUT_SECONDS"
+WAKE_WORD_THRESHOLD_ENV = "WAKE_WORD_THRESHOLD"
+WAKE_WORD_SCORE_ENV = "WAKE_WORD_SCORE"
+WAKE_WORD_PRE_ROLL_MS_ENV = "WAKE_WORD_PRE_ROLL_MS"
+WAKE_WORD_MODEL_DIR_ENV = "WAKE_WORD_MODEL_DIR"
+DEFAULT_WAKE_WORDS = "Hey Reachy, Hey Richy"
+DEFAULT_WAKE_WORD_TIMEOUT_SECONDS = 45.0
+DEFAULT_WAKE_WORD_THRESHOLD = 0.25
+DEFAULT_WAKE_WORD_SCORE = 1.5
+DEFAULT_WAKE_WORD_PRE_ROLL_MS = 400
 HF_LOCAL_CONNECTION_MODE = "local"
 HF_DEPLOYED_CONNECTION_MODE = "deployed"
 HF_REALTIME_SESSION_PROXY_URL = "https://pollen-robotics-reachy-mini-realtime-url.hf.space/session"
@@ -173,6 +185,53 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
     logger.warning("Invalid boolean value for %s=%r, using default=%s", name, raw, default)
     return default
+
+
+def _env_float(
+    name: str,
+    default: float,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    """Parse a float environment variable with optional inclusive bounds."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        logger.warning("Invalid float value for %s=%r, using default=%s", name, raw, default)
+        return default
+    if (min_value is not None and value < min_value) or (max_value is not None and value > max_value):
+        logger.warning("Out-of-range value for %s=%r, using default=%s", name, raw, default)
+        return default
+    return value
+
+
+def _env_int(name: str, default: int, *, min_value: int | None = None) -> int:
+    """Parse an integer environment variable with an optional lower bound."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        logger.warning("Invalid integer value for %s=%r, using default=%s", name, raw, default)
+        return default
+    if min_value is not None and value < min_value:
+        logger.warning("Out-of-range value for %s=%r, using default=%s", name, raw, default)
+        return default
+    return value
+
+
+def _env_optional_str(name: str) -> str | None:
+    """Return a stripped non-empty environment string or None."""
+    raw = os.getenv(name)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    return stripped or None
 
 
 # How readily the robot gestures, calmest first. Each level sets how sure the gesture model must be (see
@@ -403,6 +462,15 @@ class Config:
     CAMERA_ENABLED = _env_flag(CAMERA_ENABLED_ENV, default=True)
     LOCAL_VAD_ENABLED = _env_flag("LOCAL_VAD_ENABLED", default=True)
     LOCAL_BARGE_IN_ENABLED = _env_flag("LOCAL_BARGE_IN_ENABLED", default=True)
+    WAKE_WORD_ENABLED = _env_flag(WAKE_WORD_ENABLED_ENV, default=False)
+    WAKE_WORDS = _env_optional_str(WAKE_WORDS_ENV) or DEFAULT_WAKE_WORDS
+    WAKE_WORD_TIMEOUT_SECONDS = _env_float(WAKE_WORD_TIMEOUT_SECONDS_ENV, DEFAULT_WAKE_WORD_TIMEOUT_SECONDS)
+    WAKE_WORD_THRESHOLD = _env_float(
+        WAKE_WORD_THRESHOLD_ENV, DEFAULT_WAKE_WORD_THRESHOLD, min_value=0.0, max_value=1.0
+    )
+    WAKE_WORD_SCORE = _env_float(WAKE_WORD_SCORE_ENV, DEFAULT_WAKE_WORD_SCORE, min_value=0.0)
+    WAKE_WORD_PRE_ROLL_MS = _env_int(WAKE_WORD_PRE_ROLL_MS_ENV, DEFAULT_WAKE_WORD_PRE_ROLL_MS, min_value=0)
+    WAKE_WORD_MODEL_DIR = _env_optional_str(WAKE_WORD_MODEL_DIR_ENV)
     GESTURES_ENABLED = _env_flag("GESTURES_ENABLED", default=True)
     GESTURES_LEVEL = _env_gestures_level()
     HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
@@ -531,6 +599,15 @@ def refresh_runtime_config_from_env() -> None:
     config.CAMERA_ENABLED = _env_flag(CAMERA_ENABLED_ENV, default=True)
     config.LOCAL_VAD_ENABLED = _env_flag("LOCAL_VAD_ENABLED", default=True)
     config.LOCAL_BARGE_IN_ENABLED = _env_flag("LOCAL_BARGE_IN_ENABLED", default=True)
+    config.WAKE_WORD_ENABLED = _env_flag(WAKE_WORD_ENABLED_ENV, default=False)
+    config.WAKE_WORDS = _env_optional_str(WAKE_WORDS_ENV) or DEFAULT_WAKE_WORDS
+    config.WAKE_WORD_TIMEOUT_SECONDS = _env_float(WAKE_WORD_TIMEOUT_SECONDS_ENV, DEFAULT_WAKE_WORD_TIMEOUT_SECONDS)
+    config.WAKE_WORD_THRESHOLD = _env_float(
+        WAKE_WORD_THRESHOLD_ENV, DEFAULT_WAKE_WORD_THRESHOLD, min_value=0.0, max_value=1.0
+    )
+    config.WAKE_WORD_SCORE = _env_float(WAKE_WORD_SCORE_ENV, DEFAULT_WAKE_WORD_SCORE, min_value=0.0)
+    config.WAKE_WORD_PRE_ROLL_MS = _env_int(WAKE_WORD_PRE_ROLL_MS_ENV, DEFAULT_WAKE_WORD_PRE_ROLL_MS, min_value=0)
+    config.WAKE_WORD_MODEL_DIR = _env_optional_str(WAKE_WORD_MODEL_DIR_ENV)
     config.GESTURES_ENABLED = _env_flag("GESTURES_ENABLED", default=True)
     config.GESTURES_LEVEL = _env_gestures_level()
 

@@ -44,6 +44,7 @@ class ToolDependencies:
     camera_enabled: bool = False
     motion_duration_s: float = 1.0
     go_to_sleep: Callable[[], dict[str, Any]] | None = None
+    enter_standby: Callable[[], dict[str, Any]] | None = None
     # NFC accessory reader (injected at runtime by console.py)
     nfc_client: Any | None = None  # NfcDaemonClient
     blank_tag_present: bool = False  # True while a blank NFC tag is on the reader
@@ -95,7 +96,7 @@ class Tool(abc.ABC):
 
 
 ALL_TOOLS: Dict[str, Tool] = {}
-_TOOLS_SIGNATURE: tuple[str, str, str | None, bool, str | None, bool] | None = None
+_TOOLS_SIGNATURE: tuple[str, str, str | None, bool, str | None, bool, bool] | None = None
 _TOOLS_INSTANCE_PATH: str | Path | None = None
 _LOADED_TOOL_CLASS_CACHE: Dict[tuple[str, str], List[type[Tool]]] = {}
 _REMOTE_TOOL_RETRY_DELAY_S = 0.25
@@ -106,6 +107,7 @@ _EXTERNAL_TOOL_MODULE_NAMESPACE = "reachy_mini_conversation_app._external_tools"
 # this flag, which is part of the registry signature so initialize_tools() rebuilds.
 ACCESSORY_PERSONALITY_TOOL_NAME = "create_accessory_personality"
 _ACCESSORY_PERSONALITY_TOOL_AVAILABLE = False
+ENTER_STANDBY_TOOL_NAME = "enter_standby"
 
 
 def set_accessory_personality_tool_available(available: bool) -> bool:
@@ -308,7 +310,7 @@ def _build_tool_registry(
 
 def _tool_registry_signature(
     instance_path: str | Path | None,
-) -> tuple[str, str, str | None, bool, str | None, bool]:
+) -> tuple[str, str, str | None, bool, str | None, bool, bool]:
     """Return the runtime inputs that determine the active tool registry."""
     return (
         config.REACHY_MINI_CUSTOM_PROFILE or "default",
@@ -317,6 +319,7 @@ def _tool_registry_signature(
         bool(config.AUTOLOAD_EXTERNAL_TOOLS),
         _normalize_signature_path(instance_path),
         _ACCESSORY_PERSONALITY_TOOL_AVAILABLE,
+        bool(config.WAKE_WORD_ENABLED),
     )
 
 
@@ -332,6 +335,12 @@ def _read_profile_tool_names(instance_path: str | Path | None) -> list[str]:
         raise RuntimeError(f"Failed to read tools for profile {profile!r}") from exc
 
     tool_names.extend(tool.value for tool in SystemTool if tool.value not in tool_names)
+
+    if config.WAKE_WORD_ENABLED:
+        if ENTER_STANDBY_TOOL_NAME not in tool_names:
+            tool_names.append(ENTER_STANDBY_TOOL_NAME)
+    elif ENTER_STANDBY_TOOL_NAME in tool_names:
+        tool_names.remove(ENTER_STANDBY_TOOL_NAME)
 
     # Offered by default to every profile while a reader is attached, unless the
     # profile's tools were set explicitly in the Tool access panel.

@@ -17,6 +17,8 @@ dependencies = [
     "sentencepiece>=0.2.1",
     #Gesture model and local speech detection; reachy-mini pins the same version
     "onnxruntime>=1.27.0",
+    #Local open-vocabulary wake word detection
+    "sherpa-onnx>=2.0.2",
     #Takes the locks huggingface-hub downloads under; the same floor as huggingface-hub
     "filelock>=3.10.0",
 

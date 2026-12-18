@@ -52,10 +52,14 @@ class ConversationHandler(AsyncStreamHandler, ABC):
     _transcript_observer: Callable[[str, str, bool], None] | None = None
     _latency_observer: Callable[[dict[str, int | str | None]], None] | None = None
     _vad_observer: Callable[[VADStatus], None] | None = None
+    standby: bool = False
+    suppress_startup_greeting: bool = False
 
     def __init__(self) -> None:
         """Initialize the stream handler and shared idle/activity tracking."""
         super().__init__()
+        self.standby = False
+        self.suppress_startup_greeting = False
         self.paced_playback = False
         self.playback_gain = 1.0
         self.playback_epoch = 0

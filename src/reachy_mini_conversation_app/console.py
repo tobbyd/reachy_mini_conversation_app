@@ -64,6 +64,7 @@ from reachy_mini_conversation_app.personality_routes import (
 )
 from reachy_mini_conversation_app.profile_tool_routes import register_profile_tool_methods
 from reachy_mini_conversation_app.audio.startup_config import apply_audio_startup_config
+from reachy_mini_conversation_app.audio.wake_word_gate import WakeWordGate, WakeWordState
 from reachy_mini_conversation_app.conversation_handler import (
     FINISH_SPEAKING_TIMEOUT_S,
     VADStatus,
@@ -184,12 +185,47 @@ class LocalStream:
         # _install_handler so the first install can inject it like any later one.
         self._rfid_controller: Optional[RfidController] = None
         self._startup_accessory_personality = startup_accessory_personality
+        self._initial_greeting_completed = False
+        self._wake_word_gate = self._build_wake_word_gate()
         self._install_handler(handler)
+
+    def _build_wake_word_gate(self) -> WakeWordGate:
+        """Create a WakeWordGate configured from the current runtime config."""
+        return WakeWordGate(
+            enabled=config.WAKE_WORD_ENABLED,
+            wake_words=config.WAKE_WORDS,
+            timeout_s=config.WAKE_WORD_TIMEOUT_SECONDS,
+            threshold=config.WAKE_WORD_THRESHOLD,
+            score=config.WAKE_WORD_SCORE,
+            pre_roll_ms=config.WAKE_WORD_PRE_ROLL_MS,
+            model_dir=config.WAKE_WORD_MODEL_DIR,
+            on_state_change=self._on_wake_word_state_change,
+            on_wake=self._on_wake_word_detected,
+        )
+
+    def _sync_handler_wake_word_state(self, handler: ConversationHandler) -> None:
+        """Apply current wake word standby and greeting flags to ``handler``."""
+        handler.standby = self._wake_word_gate.is_blocking
+        if self._initial_greeting_completed and self._wake_word_gate.is_blocking:
+            handler.suppress_startup_greeting = True
+
+    def _on_wake_word_state_change(self, state: WakeWordState) -> None:
+        """Keep active handler standby state and robot listening pose aligned with the gate."""
+        self.handler.standby = state in (WakeWordState.STANDBY, WakeWordState.FAILED)
+        if state == WakeWordState.STANDBY and self._tool_deps is not None:
+            self._tool_deps.movement_manager.set_listening(False)
+
+    def _on_wake_word_detected(self, keyword: str) -> None:
+        """Trigger visual listening feedback and mark activity when a wake word fires."""
+        if self._tool_deps is not None:
+            self._tool_deps.movement_manager.set_listening(True)
+        self.handler._mark_activity("wake_word")
 
     def _install_handler(self, handler: ConversationHandler) -> None:
         """Set the active handler and wire LocalStream-owned helpers into it."""
         self.handler = handler
         self.handler._clear_queue = self.clear_audio_queue
+        self._sync_handler_wake_word_state(handler)
         self._inject_rfid_into_handler()
         self._attach_observers_to_handler()
 
@@ -275,6 +311,8 @@ class LocalStream:
 
     def _dispatch_activity(self, reason: str) -> None:
         """Fan one activity reason out to JSON-RPC clients."""
+        if reason == "startup_greeting_prompt":
+            self._initial_greeting_completed = True
         if self._rpc is not None:
             # Raw reason (the browser orb maps it exactly like the old SSE feed)...
             self._rpc.broadcast_threadsafe("conversation.activity", {"reason": reason})
@@ -927,6 +965,8 @@ class LocalStream:
                 continue
 
             self._set_backend_connection_state("connecting")
+            if config.WAKE_WORD_ENABLED and self._initial_greeting_completed:
+                self.handler.suppress_startup_greeting = True
             try:
                 await self.handler.start_up()
             except asyncio.CancelledError:
@@ -975,6 +1015,9 @@ class LocalStream:
                 pass  # Instance .env loading is optional; continue with defaults
             load_settings_into_runtime(self._instance_path)
 
+        self._wake_word_gate = self._build_wake_word_gate()
+        self._sync_handler_wake_word_state(self.handler)
+
         # Always expose settings UI if a settings app is available
         # (do this AFTER loading the instance .env so status endpoint sees the right value)
         self._init_settings_ui_if_needed()
@@ -1009,7 +1052,7 @@ class LocalStream:
             # Capture loop for cross-thread personality actions
             loop = asyncio.get_running_loop()
             self._asyncio_loop = loop  # type: ignore[assignment]
-            # Connect the backend first so it overlaps the warmup and audio config below.
+            # Connect the backend first so it overlaps the warmup, audio config, and wake word model load.
             handler_task = asyncio.create_task(self._run_handler_startup_loop(), name="realtime-handler")
             self._tasks = [
                 handler_task,
@@ -1019,6 +1062,7 @@ class LocalStream:
                 await asyncio.gather(
                     asyncio.sleep(1),  # give the pipelines time to start
                     asyncio.to_thread(apply_audio_startup_config, self._robot, logger=logger),
+                    self._wake_word_gate.initialize(),
                 )
                 if self._stop_event.is_set():
                     return
@@ -1028,6 +1072,7 @@ class LocalStream:
             except asyncio.CancelledError:
                 logger.info("Tasks cancelled during shutdown")
             finally:
+                self._wake_word_gate.close()
                 # Ensure handler connection is closed
                 await self.handler.shutdown()
 
@@ -1080,6 +1125,45 @@ class LocalStream:
         except Exception as e:
             future.cancel()
             logger.warning("Could not wait for speech to finish: %s: %s", type(e).__name__, e)
+
+    def enter_standby(self) -> dict[str, Any]:
+        """Wait for current assistant speech to finish, then return to wake word standby."""
+        if self._wake_word_gate.state == WakeWordState.DISABLED:
+            return {"status": "wake_word_disabled"}
+
+        self.finish_speaking()
+        loop = self._asyncio_loop
+        if loop is None or not loop.is_running():
+            changed = self._wake_word_gate.enter_standby()
+            return {"status": "standby" if changed else self._wake_word_gate.state.value}
+
+        done = threading.Event()
+        changed_holder: list[bool] = [False]
+
+        def _switch() -> None:
+            try:
+                changed_holder[0] = self._wake_word_gate.enter_standby()
+            finally:
+                done.set()
+
+        loop.call_soon_threadsafe(_switch)
+        done.wait(timeout=5.0)
+        return {"status": "standby" if changed_holder[0] else self._wake_word_gate.state.value}
+
+    def _is_playback_active(self) -> bool:
+        """Return whether assistant audio is currently queued or playing out."""
+        pending = self.handler.playback_pending_frames
+        until = self.handler.playback_until
+        return (isinstance(pending, (int, float)) and pending > 0) or (
+            isinstance(until, (int, float)) and time.monotonic() < until
+        )
+
+    def _has_active_tools(self) -> bool:
+        """Return whether any background tools are currently running on the active handler."""
+        tool_manager = getattr(self.handler, "tool_manager", None)
+        if tool_manager is None:
+            return False
+        return bool(tool_manager.get_running_tools())
 
     async def clear_audio_queue(self) -> None:
         """Invalidate pending chunks and flush SDK playback without blocking microphone capture."""
@@ -1148,8 +1232,34 @@ class LocalStream:
                 try:
                     frame = await asyncio.wait_for(frames.get(), timeout=0.5)
                 except asyncio.TimeoutError:
+                    if self._wake_word_gate.state != WakeWordState.DISABLED:
+                        self._wake_word_gate.check_timeout(
+                            is_playing=self._is_playback_active(),
+                            last_activity_time=self.handler.last_activity_time,
+                            has_active_tools=self._has_active_tools(),
+                        )
                     continue
-                if not self._mic_muted:
+                if self._wake_word_gate.state == WakeWordState.DISABLED:
+                    if not self._mic_muted:
+                        await self.handler.receive(frame)
+                        self._emit_level("user", frame[1])
+                    continue
+                is_playing = self._is_playback_active()
+                has_active_tools = self._has_active_tools()
+                if self._mic_muted:
+                    self._wake_word_gate.check_timeout(
+                        is_playing=is_playing,
+                        last_activity_time=self.handler.last_activity_time,
+                        has_active_tools=has_active_tools,
+                    )
+                    continue
+                should_forward = await self._wake_word_gate.process_frame(
+                    frame,
+                    is_playing=is_playing,
+                    last_activity_time=self.handler.last_activity_time,
+                    has_active_tools=has_active_tools,
+                )
+                if should_forward:
                     await self.handler.receive(frame)
                     self._emit_level("user", frame[1])
         finally:
