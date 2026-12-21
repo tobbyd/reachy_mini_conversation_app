@@ -51,37 +51,21 @@ async def _wait_for(predicate: Callable[[], bool], timeout: float = 1.0) -> None
 
 
 class _FakeSession:
-    def __init__(self, batches: list[list[SimpleNamespace]], stop_event: asyncio.Event) -> None:
-        self._batches = list(batches)
+    def __init__(self, events: list[SimpleNamespace], stop_event: asyncio.Event) -> None:
+        self._events = list(events)
         self._stop_event = stop_event
-        self.realtime_inputs: list[dict[str, Any]] = []
-        self.tool_responses: list[dict[str, Any]] = []
-        self.client_contents: list[dict[str, Any]] = []
+        self.sent: list[dict[str, Any]] = []
 
-    async def close(self) -> None:
+    async def cancel(self) -> None:
         self._stop_event.set()
 
-    async def send_realtime_input(self, **kwargs: Any) -> None:
-        self.realtime_inputs.append(kwargs)
-        return None
-
-    async def send_tool_response(self, **kwargs: Any) -> None:
-        self.tool_responses.append(kwargs)
-        return None
-
-    async def send_client_content(self, **kwargs: Any) -> None:
-        self.client_contents.append(kwargs)
-        return None
+    async def send(self, event: dict[str, Any]) -> None:
+        self.sent.append(event)
 
     async def receive(self) -> AsyncIterator[SimpleNamespace]:
-        if self._batches:
-            for response in self._batches.pop(0):
-                yield response
-            return
-
+        for event in self._events:
+            yield event
         await self._stop_event.wait()
-        return
-        yield
 
 
 class _FakeConnectContext:
@@ -97,7 +81,15 @@ class _FakeConnectContext:
 
 class _FakeLiveClient:
     def __init__(self, session: _FakeSession) -> None:
-        self.aio = SimpleNamespace(live=SimpleNamespace(connect=lambda **_kwargs: _FakeConnectContext(session)))
+        async def _create(**_kwargs: Any) -> SimpleNamespace:
+            return SimpleNamespace(id="interaction-1")
+
+        self.aio = SimpleNamespace(
+            interactions=SimpleNamespace(
+                create=_create,
+                connect=lambda _id, **_kwargs: _FakeConnectContext(session),
+            )
+        )
 
 
 def _make_handler(
@@ -132,36 +124,19 @@ async def test_gemini_turn_buffers_transcripts_and_emits_audio(
 
     audio_bytes = b"\x00\x00\x10\x00" * 256
     session = _FakeSession(
-        batches=[
-            [
-                _response(
-                    _server_content(
-                        input_transcription=SimpleNamespace(text="How's it going, Reachy?"),
-                    )
-                ),
-                _response(
-                    _server_content(
-                        model_turn=SimpleNamespace(
-                            parts=[SimpleNamespace(inline_data=SimpleNamespace(data=audio_bytes))]
-                        ),
-                    )
-                ),
-                _response(
-                    _server_content(
-                        output_transcription=SimpleNamespace(text="Doing"),
-                    )
-                ),
-                _response(
-                    _server_content(
-                        output_transcription=SimpleNamespace(text=" great."),
-                    )
-                ),
-                _response(
-                    _server_content(
-                        turn_complete=True,
-                    )
-                ),
-            ]
+        events=[
+            SimpleNamespace(event_type="output.transcript.start", transcript_id="u1", source="user"),
+            SimpleNamespace(event_type="output.transcript.delta", transcript_id="u1", text="How's it going, Reachy?"),
+            SimpleNamespace(event_type="output.transcript.stop", transcript_id="u1"),
+            SimpleNamespace(
+                event_type="output.audio.append",
+                data=base64.b64encode(audio_bytes).decode("ascii"),
+            ),
+            SimpleNamespace(event_type="output.transcript.start", transcript_id="a1", source="model"),
+            SimpleNamespace(event_type="output.transcript.delta", transcript_id="a1", text="Doing"),
+            SimpleNamespace(event_type="output.transcript.delta", transcript_id="a1", text=" great."),
+            SimpleNamespace(event_type="output.transcript.stop", transcript_id="a1"),
+            SimpleNamespace(event_type="output.audio.stop"),
         ],
         stop_event=handler._stop_event,
     )
@@ -198,7 +173,7 @@ async def test_gemini_turn_buffers_transcripts_and_emits_audio(
 
 @pytest.mark.asyncio
 async def test_gemini_live_session_queues_startup_greeting(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Gemini sessions should send the profile greeting as the first text turn."""
+    """Gemini sessions should send the profile greeting as the first text input event."""
     monkeypatch.setattr(gemini_mod, "get_session_greeting_prompt", lambda: "Greet me like a tiny stage host.")
 
     handler = _make_handler(monkeypatch)
@@ -206,15 +181,15 @@ async def test_gemini_live_session_queues_startup_greeting(monkeypatch: pytest.M
     handler.client = _FakeLiveClient(session)
 
     task = asyncio.create_task(handler._run_live_session())
-    await _wait_for(lambda: len(session.client_contents) == 1)
+    await _wait_for(lambda: len(session.sent) == 1)
 
     handler._stop_event.set()
     await asyncio.wait_for(task, timeout=1.0)
 
-    sent = session.client_contents[0]
-    assert sent["turn_complete"] is True
-    assert sent["turns"].role == "user"
-    assert sent["turns"].parts[0].text == "Greet me like a tiny stage host."
+    assert session.sent[0] == {
+        "event_type": "input",
+        "content": [{"type": "text", "text": "Greet me like a tiny stage host."}],
+    }
     assert handler._startup_greeting_sent is True
 
 
@@ -223,7 +198,7 @@ async def test_gemini_startup_greeting_missing_client_content_warns_once(
     monkeypatch: pytest.MonkeyPatch,
     caplog: Any,
 ) -> None:
-    """Gemini sessions without text-turn support should not warn on every retry."""
+    """Gemini sessions without send() fail softly with a warning."""
     monkeypatch.setattr(gemini_mod, "get_session_greeting_prompt", lambda: "Greet the user.")
 
     handler = _make_handler(monkeypatch)
@@ -231,17 +206,15 @@ async def test_gemini_startup_greeting_missing_client_content_warns_once(
 
     with caplog.at_level(logging.WARNING):
         await handler._send_startup_greeting_prompt()
-        await handler._send_startup_greeting_prompt()
 
-    assert handler._startup_greeting_sent is True
-    assert caplog.text.count("Gemini session does not support send_client_content") == 1
+    assert "Failed to queue Gemini startup greeting prompt" in caplog.text
 
 
 @pytest.mark.asyncio
 async def test_gemini_camera_tool_sends_snapshot_and_returns_json_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Camera tool should push the snapshot via realtime video input and return a JSON-safe tool result."""
+    """Camera tool should push the snapshot via input.video.append and return a JSON-safe tool result."""
     monkeypatch.setattr(gemini_mod, "get_backend", lambda: "gemini")
     deps = ToolDependencies(
         reachy_mini=MagicMock(),
@@ -252,29 +225,28 @@ async def test_gemini_camera_tool_sends_snapshot_and_returns_json_result(
     session = _FakeSession([], handler._stop_event)
     handler.session = session
 
+    expected_b64 = base64.b64encode(b"jpeg-bytes").decode("ascii")
     await handler._handle_tool_result(
         ToolNotification(
             id="call_camera_1",
             tool_name="camera",
             is_idle_tool_call=False,
             status=ToolState.COMPLETED,
-            result={"b64_im": base64.b64encode(b"jpeg-bytes").decode("ascii")},
+            result={"b64_im": expected_b64},
         )
     )
 
-    # Image pushed as a realtime video frame (not embedded in FunctionResponse)
-    assert len(session.realtime_inputs) == 1
-    blob = session.realtime_inputs[0]["video"]
-    assert blob.data == b"jpeg-bytes"
-    assert blob.mime_type == "image/jpeg"
+    assert session.sent == [
+        {"event_type": "input.video.append", "data": expected_b64, "mime_type": "image/jpeg"},
+        {
+            "event_type": "function_result",
+            "call_id": "call_camera_1",
+            "name": "camera",
+            "result": {"status": "image_captured"},
+            "is_error": False,
+        },
+    ]
 
-    # Tool response is plain JSON (no binary, no parts)
-    assert len(session.tool_responses) == 1
-    function_response = session.tool_responses[0]["function_responses"][0]
-    assert function_response.response == {"status": "image_captured"}
-    assert not hasattr(function_response, "parts") or function_response.parts is None
-
-    # Console output is JSON-safe
     outputs = []
     while not handler.output_queue.empty():
         outputs.append(handler.output_queue.get_nowait())
@@ -334,8 +306,7 @@ async def test_gemini_idle_signal_starts_local_tool_without_model_input(monkeypa
 
     await handler.send_idle_signal(16.0)
 
-    assert session.realtime_inputs == []
-    assert session.tool_responses == []
+    assert session.sent == []
     start_tool.assert_awaited_once()
     start_kwargs = start_tool.await_args.kwargs
     assert start_kwargs["is_idle_tool_call"] is True
@@ -408,8 +379,7 @@ async def test_gemini_idle_tool_result_is_not_sent_to_model(
         )
     )
 
-    assert session.realtime_inputs == []
-    assert session.tool_responses == []
+    assert session.sent == []
 
 
 @pytest.mark.asyncio
@@ -506,7 +476,7 @@ async def test_video_sender_loop_pauses_while_in_standby() -> None:
         handler._stop_event.set()
 
     await asyncio.gather(handler._video_sender_loop(), _stop_after_one_tick())
-    handler.session.send_realtime_input.assert_not_awaited()
+    handler.session.send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -518,5 +488,5 @@ async def test_startup_greeting_skipped_when_suppressed(monkeypatch: pytest.Monk
     handler.suppress_startup_greeting = True
 
     await handler._send_startup_greeting_prompt()
-    handler.session.send_client_content.assert_not_awaited()
+    handler.session.send.assert_not_awaited()
     assert handler._startup_greeting_sent is True

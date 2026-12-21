@@ -104,7 +104,7 @@ HF_BACKEND = "huggingface"
 GEMINI_BACKEND = "gemini"
 # Default Gemini Live model (kept current; overridable via GEMINI_MODEL_NAME).
 GEMINI_MODEL_NAME_ENV = "GEMINI_MODEL_NAME"
-GEMINI_DEFAULT_MODEL_NAME = "gemini-4-live"
+GEMINI_DEFAULT_MODEL_NAME = "gemini-live-1"
 # API key read from GEMINI_API_KEY, falling back to GOOGLE_API_KEY.
 GEMINI_API_KEY_ENV = "GEMINI_API_KEY"
 GEMINI_GOOGLE_API_KEY_ENV = "GOOGLE_API_KEY"

@@ -119,7 +119,7 @@ Copy `.env.example` to `.env` when you want to point Hugging Face at your own lo
 | `HF_TOKEN` | Optional token for Hugging Face access. Local endpoints receive only this explicitly configured token. |
 | `REACHY_MINI_BACKEND` | Conversation backend selector: `gemini` or `huggingface`. Defaults to `huggingface` when unset (existing behaviour unchanged). |
 | `GEMINI_API_KEY` | API key for the Gemini Live API (falls back to `GOOGLE_API_KEY`). Only used when `REACHY_MINI_BACKEND=gemini`. |
-| `GEMINI_MODEL_NAME` | Gemini Live model name. Defaults to `gemini-4-live`. Only used when `REACHY_MINI_BACKEND=gemini`. |
+| `GEMINI_MODEL_NAME` | Gemini Live model name. Defaults to `gemini-live-1`. Only used when `REACHY_MINI_BACKEND=gemini`. |
 | `REACHY_MINI_APP_TIMEOUT_MINUTES` | Minutes of inactivity before Reachy goes to sleep and the app stops. Defaults to `1440` (one day); set to `0` to disable. |
 | `REACHY_MINI_INSTANCE_PATH` | Directory for this instance's data: long-term memory, user personalities and settings. Defaults to `conversation_app` beside the daemon's own config (`~/.config/reachy_mini` on Linux). Data written by an older version inside the installed package is copied over once. |
 | `REACHY_MINI_MEMORY_ENABLED` | Long-term memory. When `false`, remembered facts stay on disk but are not injected into the prompt, and the `remember` / `forget` tools decline. Defaults to `true`. |

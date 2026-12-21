@@ -40,7 +40,7 @@ dependencies = [
     "mcp>=2.0,<3",
     "mcp-types>=2.0,<3",
     "httpx2>=2.5.0",
-    "google-genai==3.8.0",
+    "google-genai>=3.11.0",
 ]
 
 [dependency-groups]
@@ -71,6 +71,7 @@ exclude-newer = "7 days"
 "pollen-bmi088-imu-library" = false
 "rustypot" = false
 "winnie-nfc" = false
+"google-genai" = false
 
 [project.entry-points."reachy_mini_apps"]
 reachy_mini_conversation_app = "reachy_mini_conversation_app.main:ReachyMiniConversationApp"

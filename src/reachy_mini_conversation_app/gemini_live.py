@@ -1,11 +1,12 @@
-"""Gemini Live API handler for real-time audio conversation.
+"""Gemini Live Interactions API handler for real-time audio conversation.
 
 Alternative realtime backend to Hugging Face. Uses the google-genai SDK's
-Live API for bidirectional audio streaming with function calling support.
+Live Interactions API (v1beta WebSocket) for bidirectional audio streaming
+with function calling support.
 
-Audio formats (per Gemini Live API spec):
-  Input:  16-bit PCM, 16 kHz, mono
-  Output: 16-bit PCM, 24 kHz, mono
+Audio formats (per Gemini Live Interactions API spec):
+  Input:  16-bit PCM, 16 kHz, mono (base64 input.audio.append)
+  Output: 16-bit PCM, 24 kHz, mono (base64 output.audio.append)
 """
 
 import json
@@ -18,7 +19,6 @@ from typing import Any, Final, Tuple, Optional
 
 import numpy as np
 from google import genai
-from google.genai import types
 from numpy.typing import NDArray
 
 from reachy_mini_conversation_app.config import (
@@ -188,6 +188,8 @@ class GeminiLiveHandler(ConversationHandler):
         self._pending_assistant_transcript_chunks: list[str] = []
         self._listening_state = False
         self._startup_greeting_sent = False
+        self._interaction_id: str | None = None
+        self._transcript_sources: dict[str, str] = {}
 
     def copy(self) -> "GeminiLiveHandler":
         """Return a fresh handler, preserving deps and voice override."""
@@ -337,11 +339,12 @@ class GeminiLiveHandler(ConversationHandler):
         try:
             if self.session is not None:
                 try:
-                    await self.session.close()
+                    await self.session.cancel()
                 except Exception:
                     pass
                 finally:
                     self.session = None
+            self._interaction_id = None
 
             if self.client is None:
                 logger.warning("Cannot restart: Gemini client not initialized yet.")
@@ -363,84 +366,87 @@ class GeminiLiveHandler(ConversationHandler):
         except Exception as e:
             logger.warning("_restart_session failed: %s", e)
 
-    def _build_live_config(self) -> types.LiveConnectConfig:
-        """Build the LiveConnectConfig for a Gemini Live session."""
+    def _build_interaction_kwargs(self) -> dict[str, Any]:
+        """Build the payload for ``client.aio.interactions.create``."""
         instructions = get_session_instructions(self.instance_path)
         voice = _resolve_gemini_voice(self._voice_override or get_session_voice())
 
-        # Convert OpenAI-style tool specs to Gemini function declarations
         tool_specs = get_tool_specs()
         logger.info(
             "Tools to be used in conversation: %s",
             [tool["name"] for tool in tool_specs],
         )
         function_declarations = _openai_tool_specs_to_gemini(tool_specs)
+        tools_payload: list[dict[str, Any]] = [
+            {
+                "type": "function",
+                "name": decl["name"],
+                "description": decl["description"],
+                **({"parameters": decl["parameters"]} if "parameters" in decl else {}),
+            }
+            for decl in function_declarations
+        ]
 
-        tools_config: list[dict[str, Any]] = []
-        if function_declarations:
-            tools_config.append({"function_declarations": function_declarations})
-
-        live_config = types.LiveConnectConfig(
-            response_modalities=[types.Modality.AUDIO],
-            system_instruction=types.Content(parts=[types.Part(text=instructions)]),
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                        voice_name=voice,
-                    ),
-                ),
-            ),
-            tools=tools_config,  # type: ignore[arg-type]
-            input_audio_transcription=types.AudioTranscriptionConfig(),
-            output_audio_transcription=types.AudioTranscriptionConfig(),
-        )
+        payload: dict[str, Any] = {
+            "model": get_gemini_model_name(),
+            "store": False,
+            "system_instruction": instructions,
+            "generation_config": {
+                "audio_config": {
+                    "input_stream": "audio/pcm;rate=16000",
+                    "voice": voice,
+                },
+            },
+        }
+        if tools_payload:
+            payload["tools"] = tools_payload
 
         logger.info(
-            "Gemini Live config: model=%r voice=%r tools=%d",
-            get_gemini_model_name(),
+            "Gemini Live Interactions config: model=%r voice=%r tools=%d",
+            payload["model"],
             voice,
-            len(function_declarations),
+            len(tools_payload),
         )
-        return live_config
+        return payload
 
-    async def _handle_tool_call(self, response: Any) -> None:
-        """Process a tool_call from Gemini and send the response back."""
-        if not response.tool_call or not response.tool_call.function_calls:
+    async def _handle_function_call_event(self, event: Any) -> None:
+        """Process a ``function_call`` event from Live Interactions and start the tool."""
+        tool_name = getattr(event, "name", None)
+        if not tool_name:
             return
 
-        for fc in response.tool_call.function_calls:
-            tool_name = fc.name
-            call_id = fc.id or str(uuid.uuid4())
-            args_dict = dict(fc.args) if fc.args else {}
-            args_json_str = json.dumps(args_dict)
+        call_id = getattr(event, "call_id", None) or str(uuid.uuid4())
+        raw_args = getattr(event, "arguments", None)
+        args_dict = dict(raw_args) if isinstance(raw_args, dict) else {}
+        args_json_str = json.dumps(args_dict)
 
-            logger.info(
-                "Gemini tool call: tool_name=%r, call_id=%s, args=%s",
-                tool_name,
-                call_id,
-                args_json_str,
-            )
+        logger.info(
+            "Gemini tool call: tool_name=%r, call_id=%s, args=%s",
+            tool_name,
+            call_id,
+            args_json_str,
+        )
 
-            background_tool = await self.tool_manager.start_tool(
-                call_id=call_id,
-                tool_call_routine=ToolCallRoutine(
-                    tool_name=tool_name,
-                    args_json_str=args_json_str,
-                    deps=self.deps,
-                ),
-                is_idle_tool_call=False,
-            )
+        background_tool = await self.tool_manager.start_tool(
+            call_id=call_id,
+            tool_call_routine=ToolCallRoutine(
+                tool_name=tool_name,
+                args_json_str=args_json_str,
+                deps=self.deps,
+            ),
+            is_idle_tool_call=False,
+        )
 
-            await self.output_queue.put(
-                AdditionalOutputs(
-                    {
-                        "role": "assistant",
-                        "content": f"🛠️ Used tool {tool_name} with args {args_json_str}. Tool ID: {background_tool.tool_id}",
-                    },
-                ),
-            )
+        await self.output_queue.put(
+            AdditionalOutputs(
+                {
+                    "role": "assistant",
+                    "content": f"🛠️ Used tool {tool_name} with args {args_json_str}. Tool ID: {background_tool.tool_id}",
+                },
+            ),
+        )
 
-            logger.info("Started background tool: %s (id=%s, call_id=%s)", tool_name, background_tool.tool_id, call_id)
+        logger.info("Started background tool: %s (id=%s, call_id=%s)", tool_name, background_tool.tool_id, call_id)
 
     async def _send_startup_greeting_prompt(self) -> None:
         """Prompt Gemini to open the conversation once the live session is ready."""
@@ -455,19 +461,12 @@ class GeminiLiveHandler(ConversationHandler):
             self._startup_greeting_sent = True
             return
 
-        send_client_content = getattr(self.session, "send_client_content", None)
-        if not callable(send_client_content):
-            self._startup_greeting_sent = True
-            logger.warning("Gemini session does not support send_client_content; startup greeting skipped")
-            return
-
         try:
-            await send_client_content(
-                turns=types.Content(
-                    role="user",
-                    parts=[types.Part(text=greeting_prompt)],
-                ),
-                turn_complete=True,
+            await self.session.send(
+                {
+                    "event_type": "input",
+                    "content": [{"type": "text", "text": greeting_prompt}],
+                }
             )
             self._startup_greeting_sent = True
             self._mark_activity("startup_greeting_prompt")
@@ -484,15 +483,18 @@ class GeminiLiveHandler(ConversationHandler):
                 completed_tool.id,
                 completed_tool.error,
             )
-            tool_result = {"error": completed_tool.error}
+            tool_result: dict[str, Any] = {"error": completed_tool.error}
+            is_error = True
         elif completed_tool.result is not None:
             tool_result = completed_tool.result
+            is_error = False
             logger.info("Tool '%s' (id=%s) succeeded.", completed_tool.tool_name, completed_tool.id)
         else:
             logger.warning(
                 "Tool '%s' (id=%s) returned no result and no error", completed_tool.tool_name, completed_tool.id
             )
             tool_result = {"error": "No result returned from tool execution"}
+            is_error = True
 
         if not self.session:
             logger.warning("Connection closed during tool '%s' execution", completed_tool.tool_name)
@@ -512,12 +514,15 @@ class GeminiLiveHandler(ConversationHandler):
                     tool_result = {"status": "image_captured"}
 
                 try:
-                    if isinstance(b64_im, str):
-                        image_bytes = base64.b64decode(b64_im)
-                    else:
-                        image_bytes = bytes(b64_im)
-                    await self.session.send_realtime_input(video=types.Blob(data=image_bytes, mime_type="image/jpeg"))
-                    logger.info("Pushed camera snapshot to Gemini via realtime video input")
+                    image_b64 = b64_im if isinstance(b64_im, str) else base64.b64encode(bytes(b64_im)).decode("ascii")
+                    await self.session.send(
+                        {
+                            "event_type": "input.video.append",
+                            "data": image_b64,
+                            "mime_type": "image/jpeg",
+                        }
+                    )
+                    logger.info("Pushed camera snapshot to Gemini via Live Interactions video event")
                 except Exception as ve:
                     logger.warning("Failed to push camera snapshot to Gemini: %s", ve)
 
@@ -525,12 +530,16 @@ class GeminiLiveHandler(ConversationHandler):
 
             if send_result_to_model:
                 self._mark_activity("tool_result_ready")
-                function_response = types.FunctionResponse(
-                    id=completed_tool.id if isinstance(completed_tool.id, str) else str(completed_tool.id),
-                    name=completed_tool.tool_name,
-                    response=tool_result,
+                call_id = completed_tool.id if isinstance(completed_tool.id, str) else str(completed_tool.id)
+                await self.session.send(
+                    {
+                        "event_type": "function_result",
+                        "call_id": call_id,
+                        "name": completed_tool.tool_name,
+                        "result": tool_result,
+                        "is_error": is_error,
+                    }
                 )
-                await self.session.send_tool_response(function_responses=[function_response])
 
             await self.output_queue.put(
                 AdditionalOutputs(
@@ -547,8 +556,7 @@ class GeminiLiveHandler(ConversationHandler):
     async def _video_sender_loop(self) -> None:
         """Send camera frames to Gemini Live at ~1 FPS for continuous visual context.
 
-        Only runs when the camera is enabled. Frames are JPEG-encoded
-        and sent via send_realtime_input(video=...).
+        Only runs when the camera is enabled and the handler is not in standby.
         """
         logger.info("Video sender loop started (1 FPS)")
         while not self._stop_event.is_set():
@@ -556,7 +564,13 @@ class GeminiLiveHandler(ConversationHandler):
                 if self.session and self.deps.camera_enabled and not self.standby:
                     frame = self.deps.reachy_mini.media.get_frame_jpeg()
                     if frame is not None:
-                        await self.session.send_realtime_input(video=types.Blob(data=frame, mime_type="image/jpeg"))
+                        await self.session.send(
+                            {
+                                "event_type": "input.video.append",
+                                "data": base64.b64encode(frame).decode("ascii"),
+                                "mime_type": "image/jpeg",
+                            }
+                        )
             except Exception as e:
                 if self._stop_event.is_set():
                     break
@@ -567,116 +581,108 @@ class GeminiLiveHandler(ConversationHandler):
         logger.info("Video sender loop stopped")
 
     async def _run_live_session(self) -> None:
-        """Establish and manage a single Gemini Live session."""
-        live_config = self._build_live_config()
+        """Create a Live Interactions session and keep it connected across drains."""
+        interaction_kwargs = self._build_interaction_kwargs()
+        interaction = await self.client.aio.interactions.create(api_version="v1beta", **interaction_kwargs)
+        self._interaction_id = interaction.id
+        self.tool_manager.start_up(tool_callbacks=[self._handle_tool_result])
+        video_task: Optional[asyncio.Task[None]] = None
 
-        async with self.client.aio.live.connect(
-            model=get_gemini_model_name(),
-            config=live_config,
-        ) as session:
-            self.session = session
-            try:
-                self._connected_event.set()
-            except Exception:
-                pass
-
-            logger.info("Gemini Live session connected successfully")
-
-            video_task: Optional[asyncio.Task[None]] = None
-            try:
-                # Start the background tool manager
-                self.tool_manager.start_up(tool_callbacks=[self._handle_tool_result])
-
-                # Start video sender if camera is available
-                if self.deps.camera_enabled:
-                    video_task = asyncio.create_task(self._video_sender_loop(), name="gemini-video-sender")
-
-                await self._send_startup_greeting_prompt()
-
-                # session.receive() yields responses for the current turn then completes.
-                # We loop so the session stays alive across multiple conversation turns.
-                while not self._stop_event.is_set():
+        try:
+            while not self._stop_event.is_set():
+                async with self.client.aio.interactions.connect(
+                    self._interaction_id,
+                    api_version="v1beta",
+                ) as session:
+                    self.session = session
                     try:
-                        async for response in session.receive():
-                            if self._stop_event.is_set():
-                                logger.info("Stop event set, breaking receive loop")
-                                break
+                        self._connected_event.set()
+                    except Exception:
+                        pass
 
-                            # Handle server content (audio, transcription, interruption)
-                            if response.server_content:
-                                content = response.server_content
+                    logger.info("Gemini Live Interactions session connected (id=%s)", self._interaction_id)
 
-                                # Handle interruption / barge-in
-                                if getattr(content, "interrupted", False) is True:
-                                    await self._handle_interruption()
+                    if video_task is None and self.deps.camera_enabled:
+                        video_task = asyncio.create_task(self._video_sender_loop(), name="gemini-video-sender")
 
-                                # Handle audio output from model
-                                if content.model_turn and content.model_turn.parts:
-                                    has_audio_part = any(
-                                        part.inline_data and part.inline_data.data for part in content.model_turn.parts
-                                    )
-                                    if has_audio_part:
-                                        await self._mark_model_response_started()
+                    await self._send_startup_greeting_prompt()
 
-                                    for part in content.model_turn.parts:
-                                        if part.inline_data and part.inline_data.data:
-                                            audio_bytes = part.inline_data.data
-                                            if isinstance(audio_bytes, str):
-                                                audio_bytes = base64.b64decode(audio_bytes)
-
-                                            if len(audio_bytes) == 0:
-                                                continue
-
-                                            audio_array = np.frombuffer(audio_bytes, dtype=np.int16)
-
-                                            if len(audio_array) == 0:
-                                                continue
-
-                                            self._mark_activity("assistant_audio_delta")
-
-                                            await self.output_queue.put(
-                                                (GEMINI_OUTPUT_SAMPLE_RATE, audio_array),
-                                            )
-
-                                # Handle input transcription (user speech)
-                                if content.input_transcription and content.input_transcription.text:
-                                    transcript = content.input_transcription.text
-                                    logger.debug("User transcript chunk: %s", transcript)
-                                    self._pending_user_transcript_chunks.append(transcript)
-                                    self._set_listening_state(True)
-                                    self._mark_activity("user_transcription_delta")
-
-                                # Handle output transcription (model speech)
-                                if content.output_transcription and content.output_transcription.text:
-                                    transcript = content.output_transcription.text
-                                    logger.debug("Assistant transcript chunk: %s", transcript)
-                                    await self._mark_model_response_started()
-                                    self._pending_assistant_transcript_chunks.append(transcript)
-
-                                # Turn complete
-                                if getattr(content, "turn_complete", False):
-                                    self._mark_activity("assistant_transcript_done")
-                                    await self._handle_turn_complete()
-
-                            # Handle tool calls
-                            if response.tool_call:
-                                self._mark_activity("tool_call_received")
-                                await self._handle_tool_call(response)
-
-                    except Exception as e:
+                    requires_reconnect = False
+                    async for event in session.receive():
                         if self._stop_event.is_set():
                             break
-                        logger.warning("Receive loop error, restarting Gemini session: %s", e)
-                        raise
+                        event_type = getattr(event, "event_type", None)
+                        if event_type == "output.audio.append":
+                            raw_audio = getattr(event, "data", None)
+                            if raw_audio:
+                                audio_bytes = base64.b64decode(raw_audio) if isinstance(raw_audio, str) else raw_audio
+                                await self._mark_model_response_started()
+                                audio_np = np.frombuffer(audio_bytes, dtype=np.int16)
+                                await self.output_queue.put((GEMINI_OUTPUT_SAMPLE_RATE, audio_np))
+                        elif event_type == "output.audio.stop":
+                            self._mark_activity("assistant_transcript_done")
+                            await self._handle_turn_complete()
+                        elif event_type == "output.interrupted":
+                            self._mark_activity("user_speech_started")
+                            await self._handle_interruption()
+                        elif event_type == "output.transcript.start":
+                            tid = getattr(event, "transcript_id", None)
+                            source = getattr(event, "source", "")
+                            if isinstance(tid, str):
+                                self._transcript_sources[tid] = str(source).lower()
+                            if str(source).lower() == "user":
+                                self._mark_activity("user_speech_started")
+                                self._set_listening_state(True)
+                        elif event_type == "output.transcript.delta":
+                            text = getattr(event, "text", None)
+                            tid = getattr(event, "transcript_id", None)
+                            source = (
+                                self._transcript_sources.get(tid, "assistant") if isinstance(tid, str) else "assistant"
+                            )
+                            if text:
+                                if source == "user":
+                                    self._mark_activity("user_transcription_delta")
+                                    self._set_listening_state(True)
+                                    self._pending_user_transcript_chunks.append(text)
+                                else:
+                                    await self._mark_model_response_started()
+                                    self._pending_assistant_transcript_chunks.append(text)
+                        elif event_type == "output.transcript.stop":
+                            tid = getattr(event, "transcript_id", None)
+                            source = (
+                                self._transcript_sources.pop(tid, "assistant") if isinstance(tid, str) else "assistant"
+                            )
+                            if source == "user":
+                                await self._flush_transcript_chunks("user", self._pending_user_transcript_chunks)
+                            else:
+                                await self._flush_transcript_chunks(
+                                    "assistant", self._pending_assistant_transcript_chunks
+                                )
+                        elif event_type == "function_call":
+                            self._mark_activity("tool_call_received")
+                            await self._handle_function_call_event(event)
+                        elif event_type == "interaction.requires_reconnection":
+                            logger.info(
+                                "Gemini Live Interactions requested reconnection (id=%s)", self._interaction_id
+                            )
+                            requires_reconnect = True
+                            break
+                        elif event_type in ("interaction.completed", "interaction.cancelled"):
+                            logger.info("Gemini Live Interactions ended: %s", event_type)
+                            return
+                        elif event_type == "error":
+                            logger.warning("Gemini Live Interactions error event: %s", getattr(event, "error", event))
 
-            finally:
-                if video_task is not None:
-                    video_task.cancel()
-                    try:
-                        await video_task
-                    except asyncio.CancelledError:
-                        pass
-                await self.tool_manager.shutdown()
+                    if not requires_reconnect:
+                        return
+        finally:
+            if video_task is not None:
+                video_task.cancel()
+                try:
+                    await video_task
+                except asyncio.CancelledError:
+                    pass
+            await self.tool_manager.shutdown()
 
     async def receive(self, frame: Tuple[int, NDArray[np.int16]]) -> None:
         """Receive audio frame from microphone and send to Gemini."""
@@ -687,24 +693,20 @@ class GeminiLiveHandler(ConversationHandler):
         if audio_frame.size == 0:
             return
 
-        # Reshape if needed
         if audio_frame.ndim == 2:
             if audio_frame.shape[1] > audio_frame.shape[0]:
                 audio_frame = audio_frame.T
             if audio_frame.shape[1] > 1:
                 audio_frame = audio_frame[:, 0]
 
-        # Resample to 16kHz if needed
         if GEMINI_INPUT_SAMPLE_RATE != input_sample_rate:
             audio_frame = _resample_audio(audio_frame, input_sample_rate, GEMINI_INPUT_SAMPLE_RATE)
 
-        # Cast to int16
         audio_frame = audio_to_int16(audio_frame)
 
-        # Send raw PCM bytes to Gemini
         try:
-            pcm_bytes = audio_frame.tobytes()
-            await self.session.send_realtime_input(audio=types.Blob(data=pcm_bytes, mime_type="audio/pcm;rate=16000"))
+            pcm_b64 = base64.b64encode(audio_frame.tobytes()).decode("ascii")
+            await self.session.send({"event_type": "input.audio.append", "data": pcm_b64})
         except Exception as e:
             logger.debug("Dropping audio frame: session not ready (%s)", e)
             return
@@ -717,13 +719,13 @@ class GeminiLiveHandler(ConversationHandler):
 
         if self.session:
             try:
-                await self.session.close()
+                await self.session.cancel()
             except Exception as e:
-                logger.debug("session.close() error: %s", e)
+                logger.debug("session.cancel() error: %s", e)
             finally:
                 self.session = None
+        self._interaction_id = None
 
-        # Clear remaining items in the output queue
         while not self.output_queue.empty():
             try:
                 self.output_queue.get_nowait()
@@ -743,16 +745,11 @@ class GeminiLiveHandler(ConversationHandler):
         if not self.session:
             raise RuntimeError("say: no active session")
 
-        send_client_content = getattr(self.session, "send_client_content", None)
-        if not callable(send_client_content):
-            raise RuntimeError("say: session does not support send_client_content")
-
-        await send_client_content(
-            turns=types.Content(
-                role="user",
-                parts=[types.Part(text=text)],
-            ),
-            turn_complete=True,
+        await self.session.send(
+            {
+                "event_type": "input",
+                "content": [{"type": "text", "text": text}],
+            }
         )
         self._mark_activity("say")
 
