@@ -133,3 +133,9 @@ ignore_missing_imports = true
 strict = true
 show_error_codes = true
 warn_unused_ignores = true
+
+[tool.pytest.ini_options]
+markers = [
+  "live: tests that call external paid APIs such as Gemini Live (skipped without API key)",
+  "integration: tests that download or run real local ONNX/KWS models",
+]

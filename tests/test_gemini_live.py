@@ -490,3 +490,81 @@ async def test_startup_greeting_skipped_when_suppressed(monkeypatch: pytest.Monk
     await handler._send_startup_greeting_prompt()
     handler.session.send.assert_not_awaited()
     assert handler._startup_greeting_sent is True
+
+
+@pytest.mark.asyncio
+async def test_receive_normalizes_stereo_and_resamples_to_16k_base64() -> None:
+    """receive() converts stereo/48kHz audio to 16kHz mono int16 base64 input.audio.append events."""
+    import numpy as np
+
+    handler = GeminiLiveHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
+    session = _FakeSession([], handler._stop_event)
+    handler.session = session
+
+    stereo_48k = np.full((960, 2), 1000, dtype=np.int16)
+    await handler.receive((48000, stereo_48k))
+
+    assert len(session.sent) == 1
+    event = session.sent[0]
+    assert event["event_type"] == "input.audio.append"
+    decoded = np.frombuffer(base64.b64decode(event["data"]), dtype=np.int16)
+    assert decoded.size == 320  # 960 * (16000 / 48000)
+
+
+@pytest.mark.asyncio
+async def test_say_and_shutdown_use_live_interactions_protocol() -> None:
+    """say() sends a text input event and shutdown() cancels the session and clears output_queue."""
+    handler = GeminiLiveHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
+    session = _FakeSession([], handler._stop_event)
+    handler.session = session
+
+    await handler.say("Hello there")
+    assert session.sent == [{"event_type": "input", "content": [{"type": "text", "text": "Hello there"}]}]
+
+    await handler.output_queue.put(AdditionalOutputs({"role": "assistant", "content": "stale"}))
+    await handler.shutdown()
+    assert handler.session is None
+    assert handler._stop_event.is_set()
+    assert handler.output_queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_function_call_event_starts_background_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """function_call events dispatch to BackgroundToolManager with serialized JSON args."""
+    handler = _make_handler(monkeypatch)
+    start_tool = AsyncMock(return_value=SimpleNamespace(tool_id="get_time-1"))
+    monkeypatch.setattr(type(handler.tool_manager), "start_tool", start_tool)
+
+    await handler._handle_function_call_event(
+        SimpleNamespace(event_type="function_call", name="get_time", call_id="c1", arguments={"tz": "UTC"})
+    )
+
+    start_tool.assert_awaited_once()
+    kwargs = start_tool.await_args.kwargs
+    assert kwargs["call_id"] == "c1"
+    assert kwargs["tool_call_routine"].tool_name == "get_time"
+    assert kwargs["tool_call_routine"].args_json_str == '{"tz": "UTC"}'
+
+
+@pytest.mark.asyncio
+async def test_run_live_session_reconnects_on_requires_reconnection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """interaction.requires_reconnection opens a fresh WebSocket on the same interaction id."""
+    handler = _make_handler(monkeypatch)
+    connected_ids: list[str] = []
+    sessions = [
+        _FakeSession([SimpleNamespace(event_type="interaction.requires_reconnection")], handler._stop_event),
+        _FakeSession([SimpleNamespace(event_type="interaction.completed")], handler._stop_event),
+    ]
+
+    async def _create(**_kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(id="interaction-reconnect-1")
+
+    def _connect(interaction_id: str, **_kwargs: Any) -> _FakeConnectContext:
+        connected_ids.append(interaction_id)
+        return _FakeConnectContext(sessions.pop(0))
+
+    handler.client = SimpleNamespace(
+        aio=SimpleNamespace(interactions=SimpleNamespace(create=_create, connect=_connect))
+    )
+    await asyncio.wait_for(handler._run_live_session(), timeout=1.0)
+    assert connected_ids == ["interaction-reconnect-1", "interaction-reconnect-1"]

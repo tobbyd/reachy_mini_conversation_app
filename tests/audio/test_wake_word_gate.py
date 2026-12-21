@@ -207,3 +207,38 @@ async def test_explicit_enter_standby_transitions_active_to_standby() -> None:
     assert gate.state == WakeWordState.STANDBY
     assert gate.enter_standby() is False
     gate.close()
+
+
+def test_normalize_to_mono_16k_handles_empty_stereo_and_resampling() -> None:
+    """Frame normalization handles empty arrays, stereo downmix, and 48 kHz resampling."""
+    from reachy_mini_conversation_app.audio.wake_word_gate import _normalize_to_mono_16k
+
+    assert _normalize_to_mono_16k((16000, np.empty(0, dtype=np.int16))).size == 0
+
+    stereo_48k = np.full((960, 2), 1200, dtype=np.int16)
+    mono_16k = _normalize_to_mono_16k((48000, stereo_48k))
+    assert mono_16k.ndim == 1
+    assert mono_16k.size == 320
+    assert mono_16k.dtype == np.int16
+
+
+@pytest.mark.asyncio
+async def test_pre_roll_ring_buffer_trims_oldest_samples() -> None:
+    """Pre-roll buffer keeps only the most recent pre_roll_ms samples on speech onset."""
+    vad = _StubVad([False, False, False, True])
+    detector = _StubDetector([None])
+    gate = WakeWordGate(
+        enabled=True,
+        pre_roll_ms=50,  # 800 samples at 16 kHz
+        vad_factory=lambda: vad,
+        detector_factory=lambda: detector,
+    )
+    await gate.initialize()
+
+    for val in (1000, 2000, 3000):
+        await gate.process_frame(_frame(val, 512), is_playing=False, last_activity_time=0.0, has_active_tools=False)
+    await gate.process_frame(_frame(4000, 512), is_playing=False, last_activity_time=0.0, has_active_tools=False)
+
+    assert len(detector.received) == 1
+    assert detector.received[0].size == 800 + 512
+    gate.close()

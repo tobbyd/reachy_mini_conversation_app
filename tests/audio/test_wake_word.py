@@ -110,3 +110,67 @@ def test_sherpa_detector_accepts_audio_and_resets_on_match(monkeypatch: pytest.M
 
     detector.reset()
     assert fake_spotter.reset_stream.call_count == 2
+
+
+def _make_kws_archive_bytes(filenames: tuple[str, ...]) -> bytes:
+    """Build an in-memory .tar.bz2 matching the Sherpa-ONNX KWS release layout."""
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:bz2") as tar:
+        for name in filenames:
+            payload = f"data-{name}".encode("utf-8")
+            info = tarfile.TarInfo(name=f"kws-model/{name}")
+            info.size = len(payload)
+            tar.addfile(info, io.BytesIO(payload))
+    return buf.getvalue()
+
+
+def test_ensure_kws_model_dir_downloads_verifies_and_extracts_archive(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Valid archive downloads are SHA-256 checked, extracted, and reused from cache."""
+    import hashlib
+
+    archive_bytes = _make_kws_archive_bytes(wake_word._REQUIRED_MODEL_FILES)
+    digest = hashlib.sha256(archive_bytes).hexdigest()
+    monkeypatch.setattr(wake_word, "_MODEL_ARCHIVE_SHA256", digest)
+    monkeypatch.setattr(wake_word, "cached_assets_path", lambda *args: tmp_path)
+
+    fake_response = MagicMock(content=archive_bytes)
+    fake_client = MagicMock()
+    fake_client.__enter__.return_value = fake_client
+    fake_client.get.return_value = fake_response
+    monkeypatch.setattr(wake_word.httpx, "Client", lambda **_kwargs: fake_client)
+
+    result_dir = wake_word.ensure_kws_model_dir()
+    assert result_dir == tmp_path
+    for filename in wake_word._REQUIRED_MODEL_FILES:
+        assert (tmp_path / filename).is_file()
+
+    # Second call hits cache without downloading again
+    wake_word.ensure_kws_model_dir()
+    assert fake_client.get.call_count == 1
+
+
+def test_ensure_kws_model_dir_rejects_bad_checksum_and_missing_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Bad archive checksums and incomplete custom directories raise clear errors."""
+    archive_bytes = _make_kws_archive_bytes(wake_word._REQUIRED_MODEL_FILES)
+    monkeypatch.setattr(wake_word, "_MODEL_ARCHIVE_SHA256", "0" * 64)
+    monkeypatch.setattr(wake_word, "cached_assets_path", lambda *args: tmp_path)
+
+    fake_client = MagicMock()
+    fake_client.__enter__.return_value = fake_client
+    fake_client.get.return_value = MagicMock(content=archive_bytes)
+    monkeypatch.setattr(wake_word.httpx, "Client", lambda **_kwargs: fake_client)
+
+    with pytest.raises(ValueError, match="checksum"):
+        wake_word.ensure_kws_model_dir()
+
+    custom_dir = tmp_path / "custom"
+    custom_dir.mkdir()
+    with pytest.raises(FileNotFoundError, match="missing"):
+        wake_word.ensure_kws_model_dir(custom_dir)
