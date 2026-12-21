@@ -394,8 +394,12 @@ class GeminiLiveHandler(ConversationHandler):
             "generation_config": {
                 "audio_config": {
                     "input_stream": "audio/pcm;rate=16000",
-                    "voice": voice,
                 },
+                "speech_config": [
+                    {
+                        "voice": voice,
+                    }
+                ],
             },
         }
         if tools_payload:

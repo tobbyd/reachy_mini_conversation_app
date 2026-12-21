@@ -260,7 +260,7 @@ class SherpaWakeWordDetector:
             decoder=str(resolved_dir / _DECODER_FILENAME),
             joiner=str(resolved_dir / _JOINER_FILENAME),
             num_threads=num_threads,
-            sample_rate=float(self.SAMPLE_RATE),
+            sample_rate=self.SAMPLE_RATE,
             keywords_score=keywords_score,
             keywords_threshold=keywords_threshold,
             keywords_file=str(keywords_file),
